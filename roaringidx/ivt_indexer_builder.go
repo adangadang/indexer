@@ -1,0 +1,128 @@
+package roaringidx
+
+import (
+	"fmt"
+
+	"github.com/adangadang/indexer/parser"
+
+	"github.com/adangadang/indexer/util"
+
+	"github.com/adangadang/indexer"
+)
+
+type (
+	IvtBEIndexerBuilder struct {
+		docMaxConjSize int
+
+		// panicOnError will panic program when build indexer meta
+		panicOnError bool
+
+		containerBuilder map[indexer.BEField]BEContainerBuilder
+
+		defaultParser *parser.CommonStrParser
+	}
+)
+
+func NewIndexerBuilder() *IvtBEIndexerBuilder {
+	builder := &IvtBEIndexerBuilder{
+		panicOnError:     false,
+		containerBuilder: map[indexer.BEField]BEContainerBuilder{},
+		docMaxConjSize:   1,
+		defaultParser:    parser.NewCommonStrParser(),
+	}
+	return builder
+}
+
+func (builder *IvtBEIndexerBuilder) WithErrPanic(panic bool) *IvtBEIndexerBuilder {
+	builder.panicOnError = panic
+	return builder
+}
+
+func (builder *IvtBEIndexerBuilder) ConfigureField(field string, option FieldSetting) error {
+	fieldMeta := &FieldMeta{
+		FieldSetting: option,
+		field:        indexer.BEField(field),
+	}
+	if fieldMeta.Parser == nil {
+		fieldMeta.Parser = builder.defaultParser
+	}
+	fieldContainerBuilder := NewContainerBuilder(fieldMeta)
+	if fieldContainerBuilder == nil {
+		util.PanicIf(builder.panicOnError, "field:%s settings:%+v not supported", field, option)
+		return fmt.Errorf("field:%s settings:%+v not supported", field, option)
+	}
+
+	builder.containerBuilder[indexer.BEField(field)] = fieldContainerBuilder
+	return nil
+}
+
+func (builder *IvtBEIndexerBuilder) AddDocuments(docs ...*indexer.Document) (err error) {
+	for _, doc := range docs {
+		err = builder.AddDocument(doc)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (builder *IvtBEIndexerBuilder) AddDocument(doc *indexer.Document) (err error) {
+
+	if doc == nil || len(doc.Cons) == 0 {
+		util.PanicIf(builder.panicOnError, "zero conjunction in this document")
+		return fmt.Errorf("empty document(zero conjunctions) is not allowed")
+	}
+
+	for idx, conj := range doc.Cons {
+
+		var conjID ConjunctionID
+		if conjID, err = NewConjunctionID(idx, int64(doc.ID)); err != nil {
+			indexer.Logger.Errorf("gen conjunction id for doc:%d fail, err:%s", doc.ID, err.Error())
+			util.PanicIf(builder.panicOnError, "gen conj id fail,%v", err)
+			return err
+		}
+
+		// NOTE: check conjunction contains none-configured field expression
+		// this may case logic error if we omit those boolean-expression
+		for field := range conj.Expressions {
+			if _, ok := builder.containerBuilder[field]; !ok {
+				util.PanicIf(builder.panicOnError, "document contains none-configured field:%s", field)
+				indexer.LogErrIf(true, "document contains none-configured field:%", field)
+				return fmt.Errorf("document contains none-configured field:%s", field)
+			}
+		}
+
+		for field, containerBuilder := range builder.containerBuilder {
+			expr, ok := conj.Expressions[field]
+			if !ok {
+				containerBuilder.EncodeWildcard(conjID)
+				continue
+			}
+
+			if err = containerBuilder.EncodeExpr(conjID, indexer.NewBoolExpr2(field, *expr)); err != nil {
+				util.PanicIf(builder.panicOnError, "failed evaluate boolean expression:%+v", expr)
+				return err
+			}
+		}
+	}
+
+	builder.docMaxConjSize = util.MaxInt(len(doc.Cons), builder.docMaxConjSize)
+	return nil
+}
+
+func (builder *IvtBEIndexerBuilder) BuildIndexer() (*IvtBEIndexer, error) {
+
+	indexer := NewIvtBEIndexer()
+
+	for field, fieldBuilder := range builder.containerBuilder {
+		container, err := fieldBuilder.BuildBEContainer()
+		if err != nil {
+			return nil, err
+		}
+		indexer.data[field] = container
+	}
+
+	indexer.docMaxConjSize = builder.docMaxConjSize
+
+	return indexer, nil
+}
